@@ -1,0 +1,23 @@
+application:
+  route:
+    overpass:
+      baseUrl: "https://overpass-api.de/api"
+      routeUri: "/interpreter"
+  model:
+    type: MOCK
+    input-size: 7
+    hidden-layers:
+      - size: 32
+        activation: RELU
+      - size: 16
+        activation: RELU
+    output:
+      size: 1
+      activation: IDENTITY
+      loss-function: MSE
+    training:
+      epochs: 30
+    dataSet:
+      maxRows: 10000
+      dataSetFilePath: "ml_dataset.csv"
+      trainedModelPath: "/"
