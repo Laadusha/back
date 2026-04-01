@@ -3,6 +3,11 @@ application:
     overpass:
       baseUrl: "https://overpass-api.de/api"
       routeUri: "/interpreter"
+      timeout:
+        connectTimeoutMillis: 5000
+        responseTimeoutSeconds: 30
+        readTimeoutSeconds: 20
+        writeTimeoutSeconds: 5
   model:
     type: DEEP_LEARNING
     input-size: 7

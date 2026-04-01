@@ -22,7 +22,16 @@ data class RouteProperties(
 data class OverpassProperties(
     val baseUrl: String,
     val routeUri: String,
-)
+    val timeout: TimeoutProperties,
+) {
+
+    data class TimeoutProperties(
+        val connectTimeoutMillis: Int = 10_000,
+        val responseTimeoutSeconds: Long = 120,
+        val readTimeoutSeconds: Long = 120,
+        val writeTimeoutSeconds: Long = 120,
+    )
+}
 
 data class ModelProperties(
     val inputSize: Int = 7,
