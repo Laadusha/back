@@ -41,20 +41,20 @@ class DeepLearning4jModelService(
         val inputStream = fileDataSetRepository.getModelInputStream()
 
         val model = if (inputStream != null) {
-            println("📦 Найдена модель, загружаем...")
+            println("Найдена модель, загружаем...")
 
             inputStream.use {
                 ModelSerializer.restoreMultiLayerNetwork(it)
             }
 
         } else {
-            println("⚠️ Модель не найдена, создаем новую...")
+            println("Модель не найдена, создаем новую...")
             createEmptyModel()
         }
 
         modelRef.set(model)
 
-        println("✅ Модель готова к работе")
+        println("Модель готова к работе")
     }
 
     /**
@@ -111,7 +111,7 @@ class DeepLearning4jModelService(
             labelsList.add(travelTime)
         }
 
-        println("📊 Данные загружены: ${featuresList.size}")
+        println("Данные загружены: ${featuresList.size}")
 
         val features = Nd4j.create(featuresList.toTypedArray())
         val labels = Nd4j.create(labelsList.toDoubleArray(), intArrayOf(labelsList.size, 1))
@@ -122,7 +122,7 @@ class DeepLearning4jModelService(
 
         println("Начало обучения...")
 
-        for (epoch in 0 until 30) {
+        for (epoch in 0 until properties.model.training.epochs) {
             model.fit(dataset)
             println("Epoch $epoch завершен")
         }
@@ -138,7 +138,7 @@ class DeepLearning4jModelService(
         // ГЛАВНОЕ — атомарно подменяем модель в памяти
         modelRef.set(model)
 
-        println("🔄 Модель в памяти обновлена")
+        println("Модель в памяти обновлена")
 
         return model
     }

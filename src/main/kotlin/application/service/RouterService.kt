@@ -4,7 +4,10 @@ import application.client.OverpassApiReactorClient
 import application.client.dto.request.OverpassRequestDto
 import application.client.dto.response.OverpassResponseDto
 import org.springframework.stereotype.Service
+import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 @Service
 class RouterService(
@@ -33,7 +36,6 @@ class RouterService(
         dropoffLat: Double,
         dropoffLon: Double
     ): OverpassResponseDto {
-
         // 1. Вычисляем расстояние между точками (в метрах)
         val distance = haversineMeters(
             pickupLat, pickupLon,
@@ -61,7 +63,7 @@ class RouterService(
             maxLon = bbox.maxLon
         )
 
-        // 👉 5. Дёргаем Overpass API
+        // 5. Дёргаем Overpass API
         return overpassApiClient.fetchRoads(request)
     }
 
@@ -124,19 +126,26 @@ class RouterService(
         lon2: Double
     ): Double {
 
-        val R = 6371000.0 // радиус Земли
-
         val dLat = Math.toRadians(lat2 - lat1)
         val dLon = Math.toRadians(lon2 - lon1)
 
-        val a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-            Math.cos(Math.toRadians(lat1)) *
-            Math.cos(Math.toRadians(lat2)) *
-            Math.sin(dLon / 2) *
-            Math.sin(dLon / 2)
+        val a = sin(dLat / 2) * sin(dLat / 2) +
+            cos(Math.toRadians(lat1)) *
+            cos(Math.toRadians(lat2)) *
+            sin(dLon / 2) *
+            sin(dLon / 2)
 
-        val c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
+        val c = 2 * atan2(sqrt(a), sqrt(1 - a))
 
-        return R * c
+        return EARTH_RADIUS_METERS * c
+    }
+
+    companion object {
+        /**
+         * Средний радиус Земли в метрах.
+         *
+         * Используется в формуле Haversine для расчета расстояния между координатами.
+         */
+        private const val EARTH_RADIUS_METERS = 6_371_000.0
     }
 }

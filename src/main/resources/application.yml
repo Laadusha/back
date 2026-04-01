@@ -4,7 +4,7 @@ application:
       baseUrl: "https://overpass-api.de/api"
       routeUri: "/interpreter"
   model:
-    type: MOCK
+    type: DEEP_LEARNING
     input-size: 7
     hidden-layers:
       - size: 32
@@ -20,4 +20,4 @@ application:
     dataSet:
       maxRows: 10000
       dataSetFilePath: "ml_dataset.csv"
-      trainedModelPath: "/"
+      trainedModelPath: "trained.zip"

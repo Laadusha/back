@@ -109,7 +109,7 @@ class DataSetConverter {
         reader.close()
         writer.close()
 
-        println("✅ Done!")
+        println("Done!")
         println("Всего: $total")
         println("Валидных: $valid")
     }

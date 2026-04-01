@@ -1,5 +1,6 @@
 package application.service
 
+import application.client.dto.response.OverpassResponseDto
 import application.controller.dto.request.RoutePredictionRequestDto
 import application.controller.dto.response.PointDto
 import application.controller.dto.response.RoutePredictionResponseDto
@@ -15,14 +16,28 @@ import kotlin.math.sqrt
 
 @Service
 class RoutePredictionService(
-    private val modelService: ModelService
+    private val modelService: ModelService,
+    private val routerService: RouterService,
 ) {
 
     /**
      * ===== MAIN =====
      */
-    fun predictRoute(request: RoutePredictionRequestDto): RoutePredictionResponseDto {
-        val graph = buildSimpleGraph(request)
+    suspend fun predictRoute(request: RoutePredictionRequestDto): RoutePredictionResponseDto {
+        // Получаем реальные дороги
+        val overpass = routerService.getRoute(
+            request.pickupLat,
+            request.pickupLon,
+            request.dropoffLat,
+            request.dropoffLon
+        )
+
+        // 2. Строим граф из OSM
+        val graph = buildGraphFromOverpass(overpass)
+
+        if (graph.nodes.isEmpty()) {
+            error("Graph is empty — Overpass returned no data")
+        }
 
         val startNode = graph.findClosestNode(request.pickupLat, request.pickupLon)
         val endNode = graph.findClosestNode(request.dropoffLat, request.dropoffLon)
@@ -57,8 +72,10 @@ class RoutePredictionService(
         val hour = now.hour / 24.0
         val day = now.dayOfWeek.value / 7.0
 
+        val normalizedDistance = edge.distance / 1000.0
+
         val features = doubleArrayOf(
-            edge.distance,
+            normalizedDistance,
             hour,
             day,
             edge.from.lat,
@@ -68,6 +85,7 @@ class RoutePredictionService(
         )
 
         return modelService.predict(features)
+            .coerceAtLeast(0.1)
     }
 
     /**
@@ -117,6 +135,12 @@ class RoutePredictionService(
             current = previous[current]
         }
 
+        val distance = distances.getValue(end)
+
+        if (distance == Double.MAX_VALUE) {
+            error("Route not found between points")
+        }
+
         return path.reversed() to distances.getValue(end)
     }
 
@@ -144,41 +168,45 @@ class RoutePredictionService(
         return total
     }
 
-    /**
-     * ===== GRAPH =====
-     */
-    private fun buildSimpleGraph(request: RoutePredictionRequestDto): Graph {
-
-        var idCounter = 1L
-
-        val start = Node(idCounter++, request.pickupLat, request.pickupLon)
-        val mid = Node(
-            idCounter++,
-            (request.pickupLat + request.dropoffLat) / 2,
-            (request.pickupLon + request.dropoffLon) / 2
-        )
-        val end = Node(idCounter++, request.dropoffLat, request.dropoffLon)
-
-        val nodes = mapOf(
-            start.id to start,
-            mid.id to mid,
-            end.id to end
-        )
-
-        val edges = listOf(
-            createEdge(start, mid),
-            createEdge(mid, end),
-            createEdge(start, end)
-        )
-
+    private fun buildGraphFromOverpass(response: OverpassResponseDto): Graph {
+        val nodesMap = mutableMapOf<Long, Node>()
+        val edges = mutableListOf<Edge>()
         val adjacency = mutableMapOf<Long, MutableList<Edge>>()
 
-        edges.forEach { edge ->
-            adjacency.computeIfAbsent(edge.from.id) { mutableListOf() }
-                .add(edge)
-        }
+        // 1. Собираем все nodes
+        response.elements
+            .filter { it.type == "node" }
+            .forEach { element ->
+                nodesMap[element.id] = Node(
+                    id = element.id,
+                    lat = element.lat!!,
+                    lon = element.lon!!
+                )
+            }
 
-        return Graph(nodes, edges, adjacency)
+        // 2. Собираем дороги (ways → edges)
+        response.elements
+            .filter { it.type == "way" }
+            .forEach { way ->
+                val nodeIds = way.nodes ?: return@forEach
+
+                for (i in 0 until nodeIds.size - 1) {
+
+                    val from = nodesMap[nodeIds[i]] ?: continue
+                    val to = nodesMap[nodeIds[i + 1]] ?: continue
+
+                    val edge = createEdge(from, to)
+                    val reverseEdge = createEdge(to, from)
+
+                    edges.add(edge)
+                    edges.add(reverseEdge)
+
+                    adjacency.computeIfAbsent(from.id) { mutableListOf() }.add(edge)
+                    adjacency.computeIfAbsent(to.id) { mutableListOf() }.add(reverseEdge)
+                }
+            }
+
+        return Graph(nodesMap, edges, adjacency)
     }
 
     /**

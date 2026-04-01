@@ -1,12 +1,14 @@
 package application.repository
 
 import application.properties.ApplicationProperties
+import org.springframework.stereotype.Repository
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
 import java.io.InputStreamReader
 
+@Repository
 class FileDataSetRepository(
     private val properties: ApplicationProperties,
 ) {
@@ -43,7 +45,7 @@ class FileDataSetRepository(
         // 2. Пробуем файловую систему
         val file = File(path)
         if (file.exists()) {
-            println("📁 Модель найдена в файловой системе: ${file.absolutePath}")
+            println("Модель найдена в файловой системе: ${file.absolutePath}")
             return FileInputStream(file)
         }
 
