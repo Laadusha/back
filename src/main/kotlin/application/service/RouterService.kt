@@ -3,19 +3,48 @@ package application.service
 import application.client.OverpassApiReactorClient
 import application.client.dto.request.OverpassRequestDto
 import application.client.dto.response.OverpassResponseDto
+import application.service.GeoUtils.haversineMeters
 import org.springframework.stereotype.Service
-import kotlin.math.atan2
 import kotlin.math.cos
-import kotlin.math.sin
-import kotlin.math.sqrt
 
+/**
+ * Сервис маршрутизации, отвечающий за получение дорожного графа
+ * из OpenStreetMap через Overpass API.
+ *
+ * Основные обязанности:
+ * - расчет расстояния между точками
+ * - построение bounding box вокруг маршрута
+ * - формирование запроса к Overpass API
+ * - получение дорожных данных (ways и nodes)
+ *
+ * Данный сервис не строит маршрут напрямую, а возвращает "сырой" граф дорог.
+ */
 @Service
 class RouterService(
+    /**
+     * HTTP клиент для взаимодействия с Overpass API.
+     *
+     * Инкапсулирует:
+     * - формирование запроса
+     * - выполнение HTTP вызова
+     * - десериализацию ответа
+     */
     private val overpassApiClient: OverpassApiReactorClient,
 ) {
 
     /**
-     * Bounding Box модель
+     * Модель прямоугольной области (Bounding Box).
+     *
+     * Используется для ограничения географического запроса.
+     *
+     * Overpass API возвращает только те дороги,
+     * которые попадают внутрь данного прямоугольника.
+     *
+     * Поля:
+     * - minLat минимальная широта (юг)
+     * - minLon минимальная долгота (запад)
+     * - maxLat максимальная широта (север)
+     * - maxLon максимальная долгота (восток)
      */
     data class BoundingBox(
         val minLat: Double,
@@ -25,10 +54,24 @@ class RouterService(
     )
 
     /**
-     * Главный метод:
-     * 1. Принимает координаты начала и конца
-     * 2. Строит bounding box
-     * 3. Запрашивает дороги из Overpass API
+     * Основной метод сервиса.
+     *
+     * Выполняет полный pipeline:
+     *
+     * 1. Вычисляет расстояние между точками (по воздуху)
+     * 2. Рассчитывает динамический buffer
+     * 3. Строит bounding box
+     * 4. Формирует запрос к Overpass API
+     * 5. Получает дорожный граф
+     *
+     * @param pickupLat широта точки посадки
+     * @param pickupLon долгота точки посадки
+     * @param dropoffLat широта точки высадки
+     * @param dropoffLon долгота точки высадки
+     *
+     * @return OverpassResponseDto содержащий:
+     * - nodes (координаты)
+     * - ways (дороги)
      */
     suspend fun getRoute(
         pickupLat: Double,
@@ -36,17 +79,35 @@ class RouterService(
         dropoffLat: Double,
         dropoffLon: Double
     ): OverpassResponseDto {
-        // 1. Вычисляем расстояние между точками (в метрах)
+
+        /**
+         * Шаг 1. Расчет расстояния между точками по формуле Haversine.
+         *
+         * Результат используется для:
+         * - определения масштаба запроса
+         * - вычисления buffer зоны
+         */
         val distance = haversineMeters(
             pickupLat, pickupLon,
             dropoffLat, dropoffLon
         )
 
-        // 2. Динамический buffer (без хардкода процентов)
-        // Берём половину расстояния + небольшой запас
+        /**
+         * Шаг 2. Расчет динамического buffer.
+         *
+         * Buffer расширяет bounding box, чтобы:
+         * - дороги не обрезались
+         * - алгоритм маршрутизации имел альтернативные пути
+         */
         val bufferMeters = calculateDynamicBuffer(distance)
 
-        // 3. Строим bounding box
+        /**
+         * Шаг 3. Построение bounding box.
+         *
+         * Bounding box охватывает:
+         * - обе точки (start и end)
+         * - дополнительную область вокруг них (buffer)
+         */
         val bbox = buildBoundingBoxBetweenPoints(
             pickupLat,
             pickupLon,
@@ -55,7 +116,11 @@ class RouterService(
             bufferMeters
         )
 
-        // 4. Формируем запрос к Overpass
+        /**
+         * Шаг 4. Формирование DTO запроса к Overpass API.
+         *
+         * Включает координаты bounding box.
+         */
         val request = OverpassRequestDto(
             minLat = bbox.minLat,
             minLon = bbox.minLon,
@@ -63,25 +128,61 @@ class RouterService(
             maxLon = bbox.maxLon
         )
 
-        // 5. Дёргаем Overpass API
+        /**
+         * Шаг 5. Выполнение запроса к Overpass API.
+         *
+         * Возвращает полный набор дорожных данных внутри bounding box.
+         */
         return overpassApiClient.fetchRoads(request)
     }
 
     /**
-     * Динамический buffer:
-     * - зависит от расстояния
-     * - гарантирует, что дороги не обрежутся
+     * Вычисляет динамический buffer (в метрах).
+     *
+     * Buffer нужен для того, чтобы:
+     * - избежать обрезания дорог
+     * - включить альтернативные маршруты
+     *
+     * Логика:
+     * - короткие расстояния фиксированный buffer
+     * - средние расстояния пропорциональный buffer
+     * - длинные расстояния уменьшенный коэффициент
+     *
+     * @param distanceMeters расстояние между точками
+     * @return buffer в метрах
      */
+//    private fun calculateDynamicBuffer(distanceMeters: Double): Double {
+//        return when {
+//            distanceMeters < 500 -> 200.0
+//            distanceMeters < 2000 -> distanceMeters * 0.5
+//            else -> distanceMeters * 0.3
+//        }
+//    }
     private fun calculateDynamicBuffer(distanceMeters: Double): Double {
-        return when {
-            distanceMeters < 500 -> 200.0       // короткие поездки
-            distanceMeters < 2000 -> distanceMeters * 0.5
-            else -> distanceMeters * 0.3
+        val rawBuffer = when {
+            distanceMeters < 500 -> 50.0          // было 200
+            distanceMeters < 2000 -> distanceMeters * 0.2  // было 0.5
+            else -> distanceMeters * 0.1          // было 0.3
         }
+
+        /**
+         * Ограничение сверху (очень важно для Overpass)
+         */
+        return rawBuffer.coerceAtMost(300.0)
     }
 
     /**
-     * Строим bounding box вокруг двух точек
+     * Строит bounding box вокруг двух точек с учетом buffer.
+     *
+     * Алгоритм:
+     * 1. Находит минимальные и максимальные координаты
+     * 2. Добавляет buffer (в градусах)
+     *
+     * @param pickupLat широта старта
+     * @param pickupLon долгота старта
+     * @param dropoffLat широта финиша
+     * @param dropoffLon долгота финиша
+     * @param bufferMeters запас в метрах
      */
     private fun buildBoundingBoxBetweenPoints(
         pickupLat: Double,
@@ -91,7 +192,17 @@ class RouterService(
         bufferMeters: Double
     ): BoundingBox {
 
+        /**
+         * Перевод buffer из метров в градусы широты.
+         */
         val latBuffer = metersToLat(bufferMeters)
+
+        /**
+         * Перевод buffer из метров в градусы долготы.
+         *
+         * Важно:
+         * долгота зависит от широты из-за кривизны Земли.
+         */
         val lonBuffer = metersToLon(bufferMeters, pickupLat)
 
         return BoundingBox(
@@ -103,49 +214,53 @@ class RouterService(
     }
 
     /**
-     * Перевод метров в градусы широты
+     * Перевод метров в градусы широты.
+     *
+     * Приближение:
+     * 1 градус широты ≈ 111 км
+     *
+     * @param meters расстояние в метрах
+     * @return значение в градусах широты
      */
     private fun metersToLat(meters: Double): Double {
-        return meters / 111_000.0
+        return meters / METERS_PER_DEGREE_LATITUDE
     }
 
     /**
-     * Перевод метров в градусы долготы (зависит от широты!)
+     * Перевод метров в градусы долготы.
+     *
+     * Важно:
+     * длина градуса долготы уменьшается к полюсам.
+     *
+     * Формула учитывает косинус широты.
+     *
+     * @param meters расстояние в метрах
+     * @param lat широта точки
+     * @return значение в градусах долготы
      */
     private fun metersToLon(meters: Double, lat: Double): Double {
-        return meters / (111_000.0 * cos(Math.toRadians(lat)))
-    }
-
-    /**
-     * Расстояние между двумя точками (Haversine)
-     */
-    private fun haversineMeters(
-        lat1: Double,
-        lon1: Double,
-        lat2: Double,
-        lon2: Double
-    ): Double {
-
-        val dLat = Math.toRadians(lat2 - lat1)
-        val dLon = Math.toRadians(lon2 - lon1)
-
-        val a = sin(dLat / 2) * sin(dLat / 2) +
-            cos(Math.toRadians(lat1)) *
-            cos(Math.toRadians(lat2)) *
-            sin(dLon / 2) *
-            sin(dLon / 2)
-
-        val c = 2 * atan2(sqrt(a), sqrt(1 - a))
-
-        return EARTH_RADIUS_METERS * c
+        return meters / (METERS_PER_DEGREE_LATITUDE * cos(Math.toRadians(lat)))
     }
 
     companion object {
+
         /**
-         * Средний радиус Земли в метрах.
+         * Приблизительное количество метров в одном градусе широты.
          *
-         * Используется в формуле Haversine для расчета расстояния между координатами.
+         * Используется для перевода расстояния из метров в градусы широты
+         * при построении географических областей (например, bounding box).
+         *
+         * Основано на среднем значении:
+         * 1° широты ≈ 111 км (111 000 метров)
+         *
+         * Важно:
+         * - Это приближение, так как Земля не является идеальной сферой
+         * - Для широты погрешность минимальна и допустима для задач маршрутизации
+         *
+         * Применяется в:
+         * - функции metersToLat()
+         * - расчете buffer зоны вокруг маршрута
          */
-        private const val EARTH_RADIUS_METERS = 6_371_000.0
+        private const val METERS_PER_DEGREE_LATITUDE = 111_000.0
     }
 }

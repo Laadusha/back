@@ -2,7 +2,6 @@ package application
 
 import org.springframework.boot.SpringApplication
 import org.springframework.boot.autoconfigure.SpringBootApplication
-import reactor.core.publisher.Hooks
 
 /**
  * Главный класс Spring Boot приложения.
@@ -47,10 +46,5 @@ class Application
  *    - все бины (@Service, @Controller и т.д.)
  */
 fun main(args: Array<String>) {
-
-    // Включаем propagation контекста для Reactor (важно для корутин и WebFlux)
-    Hooks.enableAutomaticContextPropagation()
-
-    // Запуск приложения
     SpringApplication.run(Application::class.java, *args)
 }

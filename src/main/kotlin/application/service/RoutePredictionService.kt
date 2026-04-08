@@ -4,27 +4,67 @@ import application.client.dto.response.OverpassResponseDto
 import application.controller.dto.request.RoutePredictionRequestDto
 import application.controller.dto.response.PointDto
 import application.controller.dto.response.RoutePredictionResponseDto
+import application.service.GeoUtils.haversineMeters
 import application.service.model.ModelService
 import org.springframework.stereotype.Service
 import java.time.LocalDateTime
 import java.util.*
-import kotlin.math.atan2
-import kotlin.math.cos
 import kotlin.math.pow
-import kotlin.math.sin
 import kotlin.math.sqrt
 
+/**
+ * Сервис предсказания маршрута.
+ *
+ * Основная задача:
+ * - получить граф дорог из RouterService (через Overpass API)
+ * - преобразовать его в внутреннюю структуру Graph
+ * - вычислить веса ребер с помощью ML модели
+ * - найти оптимальный путь (по времени) через алгоритм Dijkstra
+ * - вернуть результат клиенту
+ *
+ * В отличие от RouterService, данный сервис:
+ * - работает уже с графом
+ * - применяет ML для оценки времени
+ * - строит финальный маршрут
+ */
 @Service
 class RoutePredictionService(
+
+    /**
+     * ML сервис для предсказания времени прохождения ребра.
+     */
     private val modelService: ModelService,
+
+    /**
+     * Сервис получения дорожного графа из Overpass API.
+     */
     private val routerService: RouterService,
 ) {
 
     /**
-     * ===== MAIN =====
+     * Основной метод предсказания маршрута.
+     *
+     * Pipeline:
+     * 1. Получение графа дорог (Overpass)
+     * 2. Построение внутреннего графа
+     * 3. Поиск ближайших узлов к точкам
+     * 4. Расчет весов ребер через ML
+     * 5. Поиск кратчайшего пути (Dijkstra)
+     * 6. Подсчет дистанции
+     * 7. Формирование ответа
+     *
+     * @param request входные координаты и параметры
+     * @return RoutePredictionResponseDto
      */
     suspend fun predictRoute(request: RoutePredictionRequestDto): RoutePredictionResponseDto {
-        // Получаем реальные дороги
+
+        /**
+         * Шаг 1. Получаем граф дорог из Overpass API.
+         *
+         * Возвращает:
+         * - nodes (координаты)
+         * - ways (связи между узлами)
+         */
         val overpass = routerService.getRoute(
             request.pickupLat,
             request.pickupLon,
@@ -32,27 +72,52 @@ class RoutePredictionService(
             request.dropoffLon
         )
 
-        // 2. Строим граф из OSM
+        /**
+         * Шаг 2. Преобразуем Overpass ответ в внутренний граф.
+         */
         val graph = buildGraphFromOverpass(overpass)
 
+        /**
+         * Проверка на пустой граф.
+         *
+         * Возможна ситуация:
+         * - Overpass не вернул данных
+         * - координаты вне дорог
+         */
         if (graph.nodes.isEmpty()) {
             error("Graph is empty — Overpass returned no data")
         }
 
+        /**
+         * Шаг 3. Находим ближайшие узлы к координатам пользователя.
+         */
         val startNode = graph.findClosestNode(request.pickupLat, request.pickupLon)
         val endNode = graph.findClosestNode(request.dropoffLat, request.dropoffLon)
 
-        // ML веса
+        /**
+         * Шаг 4. Рассчитываем веса ребер (время) через ML модель.
+         */
         graph.edges.forEach { edge ->
             edge.weight = calculateEdgeWeight(edge)
         }
 
-        // Dijkstra
+        /**
+         * Шаг 5. Запускаем алгоритм Дейкстры.
+         *
+         * Результат:
+         * - путь (список узлов)
+         * - общее время
+         */
         val (path, totalTime) = dijkstra(graph, startNode.id, endNode.id)
 
-        // дистанция по маршруту
+        /**
+         * Шаг 6. Считаем расстояние по маршруту.
+         */
         val totalDistance = calculatePathDistance(graph, path)
 
+        /**
+         * Шаг 7. Формируем ответ.
+         */
         return RoutePredictionResponseDto(
             estimatedTime = totalTime,
             distanceMeters = totalDistance,
@@ -64,16 +129,40 @@ class RoutePredictionService(
     }
 
     /**
-     * ===== ML =====
+     * Расчет веса ребра (времени прохождения) через ML модель.
+     *
+     * Формируем признаки:
+     * - расстояние (нормализованное)
+     * - время суток
+     * - день недели
+     * - координаты начала и конца ребра
+     *
+     * @param edge ребро графа
+     * @return предсказанное время
      */
     private fun calculateEdgeWeight(edge: Edge): Double {
+
+        /**
+         * Текущее время.
+         */
         val now = LocalDateTime.now()
 
+        /**
+         * Нормализация времени:
+         * - час в диапазон [0..1]
+         * - день недели в диапазон [0..1]
+         */
         val hour = now.hour / 24.0
         val day = now.dayOfWeek.value / 7.0
 
-        val normalizedDistance = edge.distance / 1000.0
+        /**
+         * Нормализация расстояния (метры → километры).
+         */
+        val normalizedDistance = edge.distanceMeters / METERS_TO_DATASET_DISTANCE_SCALE
 
+        /**
+         * Вектор признаков для ML модели.
+         */
         val features = doubleArrayOf(
             normalizedDistance,
             hour,
@@ -84,68 +173,124 @@ class RoutePredictionService(
             edge.to.lon
         )
 
+        /**
+         * Предсказание модели.
+         *
+         * coerceAtLeast:
+         * защищает от отрицательных и нулевых значений.
+         */
         return modelService.predict(features)
             .coerceAtLeast(0.1)
     }
 
     /**
-     * ===== DIJKSTRA (Long) =====
+     * Алгоритм Дейкстры для поиска оптимального маршрута.
+     *
+     * ВАЖНО:
+     * - Вес ребра (edge.weight) = время (в минутах)
+     * - Алгоритм минимизирует суммарное ВРЕМЯ, а не расстояние
+     *
+     * @return Pair:
+     * - список узлов (путь)
+     * - суммарное время маршрута (в минутах)
      */
     private fun dijkstra(
         graph: Graph,
-        start: Long,
-        end: Long
+        startNodeId: Long,
+        endNodeId: Long
     ): Pair<List<Long>, Double> {
 
-        val distances = mutableMapOf<Long, Double>().withDefault { Double.MAX_VALUE }
-        val previous = mutableMapOf<Long, Long?>()
+        /**
+         * Минимальное время достижения каждого узла.
+         *
+         * key   = nodeId
+         * value = время (в минутах)
+         */
+        val minTimeToNode = mutableMapOf<Long, Double>()
+            .withDefault { Double.MAX_VALUE }
 
-        val queue = PriorityQueue(compareBy<Pair<Long, Double>> { it.second })
+        /**
+         * Для восстановления пути:
+         * хранит предыдущий узел
+         */
+        val previousNode = mutableMapOf<Long, Long?>()
 
-        distances[start] = 0.0
-        queue.add(start to 0.0)
+        /**
+         * Очередь с приоритетом:
+         * (nodeId, accumulatedTime)
+         */
+        val priorityQueue = PriorityQueue(compareBy<Pair<Long, Double>> { it.second })
 
-        while (queue.isNotEmpty()) {
-            val (current, currentDist) = queue.poll()
+        /**
+         * Инициализация стартовой точки
+         */
+        minTimeToNode[startNodeId] = 0.0
+        priorityQueue.add(startNodeId to 0.0)
 
-            // защита от устаревших значений
-            if (currentDist > distances.getValue(current)) continue
+        while (priorityQueue.isNotEmpty()) {
 
-            if (current == end) break
+            val (currentNodeId, currentTime) = priorityQueue.poll()
 
-            for (edge in graph.adjacency[current].orEmpty()) {
+            /**
+             * Пропускаем устаревшие записи
+             */
+            if (currentTime > minTimeToNode.getValue(currentNodeId)) continue
 
-                val neighbor = edge.to.id
-                val newDist = currentDist + edge.weight
+            /**
+             * Если дошли до цели — можно остановиться
+             */
+            if (currentNodeId == endNodeId) break
 
-                if (newDist < distances.getValue(neighbor)) {
-                    distances[neighbor] = newDist
-                    previous[neighbor] = current
-                    queue.add(neighbor to newDist)
+            /**
+             * Обход соседей
+             */
+            for (edge in graph.adjacency[currentNodeId].orEmpty()) {
+
+                val neighborId = edge.to.id
+
+                /**
+                 * Новое время = текущее + вес ребра (время)
+                 */
+                val newTime = currentTime + edge.weight
+
+                if (newTime < minTimeToNode.getValue(neighborId)) {
+                    minTimeToNode[neighborId] = newTime
+                    previousNode[neighborId] = currentNodeId
+                    priorityQueue.add(neighborId to newTime)
                 }
             }
         }
 
-        // восстановление пути
+        /**
+         * Восстановление пути (идем от конца к началу)
+         */
         val path = mutableListOf<Long>()
-        var current: Long? = end
+        var current: Long? = endNodeId
 
         while (current != null) {
             path.add(current)
-            current = previous[current]
+            current = previousNode[current]
         }
 
-        val distance = distances.getValue(end)
+        /**
+         * Общее время маршрута
+         */
+        val totalTimeMinutes = minTimeToNode.getValue(endNodeId)
 
-        if (distance == Double.MAX_VALUE) {
+        /**
+         * Если путь не найден
+         */
+        if (totalTimeMinutes == Double.MAX_VALUE) {
             error("Route not found between points")
         }
 
-        return path.reversed() to distances.getValue(end)
+        return path.reversed() to totalTimeMinutes
     }
 
     /**
-     * ===== DISTANCE =====
+     * Расчет дистанции по найденному маршруту.
+     *
+     * Суммирует расстояния всех ребер пути.
      */
     private fun calculatePathDistance(
         graph: Graph,
@@ -162,18 +307,29 @@ class RoutePredictionService(
                 ?.firstOrNull { it.to.id == to }
                 ?: error("Edge not found: $from -> $to")
 
-            total += edge.distance
+            total += edge.distanceMeters
         }
 
         return total
     }
 
+    /**
+     * Построение графа из ответа Overpass API.
+     *
+     * Преобразование:
+     * - node → Node
+     * - way → последовательность Edge
+     *
+     * Также создаются обратные ребра (двусторонние дороги).
+     */
     private fun buildGraphFromOverpass(response: OverpassResponseDto): Graph {
         val nodesMap = mutableMapOf<Long, Node>()
         val edges = mutableListOf<Edge>()
         val adjacency = mutableMapOf<Long, MutableList<Edge>>()
 
-        // 1. Собираем все nodes
+        /**
+         * 1. Создание узлов.
+         */
         response.elements
             .filter { it.type == "node" }
             .forEach { element ->
@@ -184,10 +340,13 @@ class RoutePredictionService(
                 )
             }
 
-        // 2. Собираем дороги (ways → edges)
+        /**
+         * 2. Создание ребер.
+         */
         response.elements
             .filter { it.type == "way" }
             .forEach { way ->
+
                 val nodeIds = way.nodes ?: return@forEach
 
                 for (i in 0 until nodeIds.size - 1) {
@@ -210,40 +369,19 @@ class RoutePredictionService(
     }
 
     /**
-     * ===== EDGE =====
+     * Создание ребра между двумя узлами.
      */
     private fun createEdge(from: Node, to: Node): Edge {
-        val distance = haversine(from.lat, from.lon, to.lat, to.lon)
+        val distance = haversineMeters(from.lat, from.lon, to.lat, to.lon)
         return Edge(from, to, distance)
     }
 
     /**
-     * ===== HAVERSINE =====
+     * ===== MODELS =====
      */
-    private fun haversine(
-        lat1: Double,
-        lon1: Double,
-        lat2: Double,
-        lon2: Double
-    ): Double {
-
-        val R = 6371000.0
-
-        val dLat = Math.toRadians(lat2 - lat1)
-        val dLon = Math.toRadians(lon2 - lon1)
-
-        val a = sin(dLat / 2).pow(2.0) +
-            cos(Math.toRadians(lat1)) *
-            cos(Math.toRadians(lat2)) *
-            sin(dLon / 2).pow(2.0)
-
-        val c = 2 * atan2(sqrt(a), sqrt(1 - a))
-
-        return R * c
-    }
 
     /**
-     * ===== MODELS =====
+     * Узел графа.
      */
     data class Node(
         val id: Long,
@@ -251,22 +389,63 @@ class RoutePredictionService(
         val lon: Double
     )
 
+    /**
+     * Ребро графа.
+     */
     data class Edge(
         val from: Node,
         val to: Node,
-        val distance: Double,
+        val distanceMeters: Double,
         var weight: Double = 0.0
     )
 
+    /**
+     * Граф дорог.
+     */
     data class Graph(
         val nodes: Map<Long, Node>,
         val edges: List<Edge>,
         val adjacency: Map<Long, List<Edge>>
     ) {
+
+        /**
+         * Поиск ближайшего узла к координатам.
+         *
+         * Используется для привязки GPS точки к графу.
+         */
         fun findClosestNode(lat: Double, lon: Double): Node {
             return nodes.values.minBy {
                 sqrt((it.lat - lat).pow(2) + (it.lon - lon).pow(2))
             }
         }
+    }
+
+    companion object {
+        /**
+         * Коэффициент нормализации расстояния для ML модели.
+         *
+         * Используется для приведения расстояния из метров
+         * к масштабу, на котором обучалась модель.
+         *
+         * Формула в dataset:
+         * distance_norm = distance_km / 100
+         *
+         * В runtime расстояние рассчитывается в метрах,
+         * поэтому требуется преобразование:
+         *
+         * distance_norm = distance_meters / 100_000
+         *
+         * Где:
+         * - 1000 → перевод метров в километры
+         * - 100  → нормализация, использованная при обучении
+         *
+         * Итого:
+         * 100_000 = 1000 * 100
+         *
+         * Важно:
+         * - значение должно строго соответствовать preprocessing dataset
+         * - изменение требует переобучения модели
+         */
+        private const val METERS_TO_DATASET_DISTANCE_SCALE = 100_000.0
     }
 }
